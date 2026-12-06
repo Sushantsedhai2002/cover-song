@@ -1,0 +1,8 @@
+__pycache__/
+seed-vc/
+models/
+work/
+output/
+songs/
+voices/
+*.wav
