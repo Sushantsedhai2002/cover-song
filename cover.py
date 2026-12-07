@@ -328,6 +328,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--song", required=True, help="original song (mp3/wav/...)")
     ap.add_argument("--voice", required=True, help="user's singing sample, >=4 s (10-20 s is better)")
+    ap.add_argument("--run-dir", help="isolated directory for this run's intermediate files")
     ap.add_argument("--out", help="output path (.wav or .mp3). Default: output/<song>__<voice>.mp3 "
                     "(with __full suffix for --vocal-source full)")
     ap.add_argument("--octave", default="auto",
@@ -381,7 +382,7 @@ def main():
     with open(args.song, "rb") as f:
         song_id = f"{song_name}_{hashlib.sha1(f.read()).hexdigest()[:8]}"
     song_dir = os.path.join(WORK_DIR, song_id)          # cached per song: reused for every user
-    run_dir = os.path.join(song_dir, "runs", run_name)
+    run_dir = args.run_dir or os.path.join(song_dir, "runs", run_name)
     os.makedirs(run_dir, exist_ok=True)
 
     # 1-3. stems (each stage cached on disk)

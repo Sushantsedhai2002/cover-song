@@ -6,3 +6,5 @@ output/
 songs/
 voices/
 *.wav
+.venv/
+backend/data/
