@@ -35,7 +35,6 @@ MAX_RESULT_BYTES = 64 * 1024 * 1024
 STAGE_MARKERS = (
     ("--_sep", "separating"),
     ("vc_batch", "converting"),
-    ("samoye", "converting"),
     ("level match", "mixing"),
     ("-b:a", "mixing"),
 )
@@ -51,7 +50,6 @@ class WorkerConfig:
     songs_dir: Path = ROOT / "songs"
     cover_script: Path = ROOT / "cover.py"
     python: str = sys.executable
-    engine: str = "seedvc"
     timeout: int = 30 * 60
     tmp_dir: str | None = None
 
@@ -65,7 +63,6 @@ class WorkerConfig:
             songs_dir=Path(os.environ.get("WORKER_SONGS_DIR", ROOT / "songs")).resolve(),
             cover_script=Path(os.environ.get("WORKER_COVER_SCRIPT", ROOT / "cover.py")).resolve(),
             python=os.environ.get("WORKER_PYTHON", sys.executable),
-            engine=os.environ.get("WORKER_ENGINE", "seedvc"),
             timeout=int(os.environ.get("WORKER_JOB_TIMEOUT", 30 * 60)),
             tmp_dir=os.environ.get("WORKER_TMP") or None,
         )
@@ -166,9 +163,10 @@ def report(url: str, token: str, stage: str) -> None:
 
 def run_cover(config: WorkerConfig, song: Path, reference: Path, output: Path, run_dir: Path, on_stage) -> None:
     command = [config.python, str(config.cover_script), "--song", str(song), "--voice", str(reference),
-               "--out", str(output), "--run-dir", str(run_dir), "--engine", config.engine,
-               # Full vocal stem and no added reverb: keeps every sung line (see README).
-               "--vocal-source", "full", "--reverb", "0"]
+               "--out", str(output), "--run-dir", str(run_dir),
+               # Isolated, de-reverbed lead (cover.py's default): stacked backing vocals in the full
+               # stem made Seed-VC sound robotic. Lines the splitter calls backing are lost (see README).
+               "--vocal-source", "lead"]
     tail: deque[str] = deque(maxlen=40)
     process = subprocess.Popen(command, cwd=config.cover_script.parent, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)

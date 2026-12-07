@@ -3,7 +3,7 @@
 # Model weights, songs and the per-song stem cache live on a RunPod network volume (see README).
 FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
 
-ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 HF_HUB_DISABLE_XET=1 VC_ENGINE=seedvc
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 HF_HUB_DISABLE_XET=1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3.10 python3.10-venv ffmpeg git ca-certificates libsndfile1 \
  && rm -rf /var/lib/apt/lists/* \

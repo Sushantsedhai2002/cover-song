@@ -26,7 +26,7 @@ Browser ──HTTPS──▶ Caddy (TLS, static frontend, security headers)
 1. The browser gets an anonymous session cookie from `/api/config`, records 5–30 s of singing (or uploads a file), and solves Cloudflare Turnstile.
 2. `POST /api/jobs` checks the request origin, Turnstile and quotas, then decodes the audio with ffmpeg into a mono WAV. Recordings that are too short or silent are rejected here, before any GPU time is spent. The job is stored as `queued`.
 3. The scheduler (a thread in the backend) sends queued jobs to RunPod while fewer than `MAX_CONCURRENT_JOBS` are running. The job input holds no audio: only the song file name, three backend URLs, and a signed token valid for that one job.
-4. The worker downloads the reference, runs `cover.py --vocal-source full --reverb 0`, reports progress stages, and uploads the MP3. The backend accepts only a valid MP3, marks the job `completed`, and deletes the voice recording.
+4. The worker downloads the reference, runs `cover.py --vocal-source lead`, reports progress stages, and uploads the MP3. The backend accepts only a valid MP3, marks the job `completed`, and deletes the voice recording.
 5. The browser polls the job and plays or downloads the cover. Covers are deleted after `RESULT_RETENTION_HOURS` (72 h by default), and owners can delete them sooner.
 
 ## Local development
@@ -117,14 +117,16 @@ Errors are JSON `{"error": "<message for the user>"}`. Rate limits answer `429` 
 
 ## Pipeline notes
 
-The web app uses full vocals and no added reverb (`--vocal-source full --reverb 0`) to avoid losing lyrics in an additional lead/backing separation. The command-line defaults remain unchanged.
+The web app uses the isolated, de-reverbed lead vocal (`--vocal-source lead`, the command-line default). It used the full vocal stem before 2026-12-07. On "Aparibhasit", backing vocals stacked on the lead in the full stem made Seed-VC guess the note, so the converted voice sounded robotic and off-key there (for example at 0:44 and 2:29).
 
-For command-line covers that should include every singer's part, use the same settings:
+Known limitation: the karaoke separator decides lead or backing mostly by stereo position, so a lead that is double-tracked or spread wide in stereo is classified as backing and dropped. On "Aparibhasit", 45 of 234 sung seconds were lost this way (2:58–3:31, for example), and Seed-VC turned the faint leftovers into a crying sound at about 3:14. `--backing convert` also converts the backing stem to the user's voice, and `--backing keep` keeps the original singer there.
+
+For command-line covers that should include every singer's part, use the full vocal stem:
 
 ```bash
 .venv/bin/python cover.py --song songs/what_makes_you_beautiful.wav --voice what-ref.wav --vocal-source full --reverb 0
 ```
 
-The default command-line mode isolates the lead and discards backing vocals. The karaoke separator can classify entire sung sections as backing (including the section after about 27 seconds in this song), leaving music without converted singing. Full mode sends the complete vocal stem to the reference voice conversion; it does not isolate each overlapping singer or harmony individually.
+The same separator problem drops the section after about 27 seconds in this song. Full mode sends the complete vocal stem to the reference voice conversion; it does not isolate each overlapping singer or harmony individually.
 
 `COVER_MODELS_DIR` and `COVER_WORK_DIR` relocate the model weights and the per-song stem cache (the worker image points them at the network volume).
