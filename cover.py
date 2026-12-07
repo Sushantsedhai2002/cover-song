@@ -38,8 +38,9 @@ SEEDVC_DIR = os.path.join(ROOT, "seed-vc")
 SAMOYE_DIR = os.path.join(ROOT, "samoye-svc", "SaMoye-Model")
 SAMOYE_PYTHON = os.path.join(ROOT, "samoye-svc", ".venv", "bin", "python")
 ENGINES = ("seedvc", "samoye")
-MODELS_DIR = os.path.join(ROOT, "models")
-WORK_DIR = os.path.join(ROOT, "work")
+# Overridable so a GPU worker can keep weights and the per-song stem cache on a mounted volume.
+MODELS_DIR = os.environ.get("COVER_MODELS_DIR") or os.path.join(ROOT, "models")
+WORK_DIR = os.environ.get("COVER_WORK_DIR") or os.path.join(ROOT, "work")
 
 SEP_VOCALS = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 SEP_KARAOKE = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"

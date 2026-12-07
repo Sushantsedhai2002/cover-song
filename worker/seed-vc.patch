@@ -1,0 +1,24 @@
+diff --git a/inference.py b/inference.py
+index 84d673b..1167f38 100644
+--- a/inference.py
++++ b/inference.py
+@@ -134,7 +134,8 @@ def load_models(args):
+         # whisper
+         from transformers import AutoFeatureExtractor, WhisperModel
+         whisper_name = model_params.speech_tokenizer.name
+-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
++        whisper_dtype = torch.float16 if device.type == "cuda" else torch.float32
++        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype).to(device)
+         del whisper_model.decoder
+         whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
+ 
+@@ -404,7 +405,8 @@ def main(args):
+     source_name = os.path.basename(source).split(".")[0]
+     target_name = os.path.basename(target_name).split(".")[0]
+     os.makedirs(args.output, exist_ok=True)
+-    torchaudio.save(os.path.join(args.output, f"vc_{source_name}_{target_name}_{length_adjust}_{diffusion_steps}_{inference_cfg_rate}.wav"), vc_wave.cpu(), sr)
++    torchaudio.save(os.path.join(args.output, f"vc_{source_name}_{target_name}_{length_adjust}_{diffusion_steps}_{inference_cfg_rate}.wav"),
++                   vc_wave.cpu(), sr, encoding="PCM_F", bits_per_sample=32)
+ 
+ 
+ if __name__ == "__main__":

@@ -1,0 +1,23 @@
+# Build contexts are the repo root: keep models, songs, caches and secrets out of every image.
+**/.env
+**/.env.*
+!**/.env.example
+.git
+.venv
+**/.venv
+**/node_modules
+**/__pycache__
+frontend/dist
+backend/data
+models
+work
+songs
+voices
+output
+seed-vc
+samoye-svc
+docs
+*.wav
+*.mp3
+.claude
+.agents

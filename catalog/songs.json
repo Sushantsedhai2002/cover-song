@@ -1,0 +1,12 @@
+{
+  "songs": [
+    {"id": "bardali", "title": "Bardali", "artist": "Sushant KC ft. Indrakala Rai", "file": "bardali.wav"},
+    {"id": "nidari", "title": "Nidari (Ko Nimti)", "artist": "Taral, Bartika Eam Rai", "file": "nidari.wav"},
+    {"id": "maya_le", "title": "Maya Le", "artist": "John Rai", "file": "maya_le.wav"},
+    {"id": "maya_garnu_la", "title": "Maya Garnu La", "artist": "Jerry On Top, Anmol KC", "file": "maya_garnu_la.wav"},
+    {"id": "what_makes_you_beautiful", "title": "What Makes You Beautiful", "artist": "One Direction", "file": "what_makes_you_beautiful.wav"},
+    {"id": "your_man", "title": "Your Man", "artist": "Josh Turner", "file": "your_man.wav"},
+    {"id": "blue_eyes", "title": "Blue Eyes", "artist": "Yo Yo Honey Singh", "file": "blue_eyes.wav"},
+    {"id": "chaar_botal_vodka", "title": "Chaar Botal Vodka", "artist": "Yo Yo Honey Singh", "file": "chaar_botal_vodka.wav"}
+  ]
+}
