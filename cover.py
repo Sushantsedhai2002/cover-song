@@ -8,8 +8,8 @@ Pipeline
   2. Split vocals       -> lead + backing (doubles/harmonies) (Mel-RoFormer karaoke)
   3. De-reverb both     -> dry lead, dry backing              (Mel-RoFormer dereverb)
   4. Convert lead AND backing to the user's timbre             (Seed-VC 44.1 kHz singing, f0-conditioned)
-     Duets: phrases sung by the other (higher) singer are converted with their own
-     whole-octave shift so they sit in the user's range and stay in tune.
+     Each phrase gets its own whole-octave shift (sections move together) so verses,
+     choruses and a duet partner's lines all sit in the user's range and stay in tune.
   5. Mix converted vocals (+ light reverb) over the instrumental
 
 Works for Nepali: Seed-VC's content encoder is Whisper (multilingual, includes Nepali);
@@ -19,6 +19,8 @@ Usage
   HF_HUB_DISABLE_XET=1 .venv/bin/python cover.py --song songs/bardali.wav --voice reference.wav
   # Preserve the full vocal input when the karaoke split removes words:
   .venv/bin/python cover.py --song songs/bardali.wav --voice reference.wav --vocal-source full --reverb 0
+  # Use SaMoye-SVC instead of Seed-VC for step 4 (or set VC_ENGINE=samoye in the environment or .env):
+  .venv/bin/python cover.py --song songs/nidari.wav --voice voices/runtime.wav --engine samoye
 """
 import argparse
 import glob
@@ -33,6 +35,9 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SEEDVC_DIR = os.path.join(ROOT, "seed-vc")
+SAMOYE_DIR = os.path.join(ROOT, "samoye-svc", "SaMoye-Model")
+SAMOYE_PYTHON = os.path.join(ROOT, "samoye-svc", ".venv", "bin", "python")
+ENGINES = ("seedvc", "samoye")
 MODELS_DIR = os.path.join(ROOT, "models")
 WORK_DIR = os.path.join(ROOT, "work")
 
@@ -59,6 +64,15 @@ def child_env(device):
     if device == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
     return env
+
+
+def load_dotenv(path=os.path.join(ROOT, ".env")):
+    """Minimal KEY=VALUE reader; real environment variables win."""
+    if os.path.exists(path):
+        for line in open(path):
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                os.environ.setdefault(key.strip(), value.strip().strip("'\""))
 
 
 def free_gpu_gb():
@@ -170,18 +184,68 @@ def phrases_of(f0, voiced, fps, threshold_hz, min_gap=0.35):
     return out
 
 
-def phrase_mask(phrases, n_frames, fps, n_samples, fade=0.08, pad=0.3):
-    """Per-sample mask, 1 inside 'other singer' phrases, crossfaded in the surrounding silence."""
+def plan_octaves(phrases, ref_hz, default_shift, fps, switch_penalty=3.0, full_weight_s=1.5,
+                 candidates=(-24, -12, 0, 12, 24)):
+    """Whole-octave shift per phrase, putting each phrase near the user's sung pitch.
+
+    One shift for the whole song fails when verses and choruses sit an octave apart: fitting the
+    chorus into the user's range pushes the verses an octave below it (deep, growly, unlike the
+    user). Viterbi over phrases: cost = semitones between the shifted phrase median and the
+    reference median, plus switch_penalty for each octave change between neighbouring phrases,
+    so whole sections move together instead of single phrases flipping. Phrases shorter than
+    full_weight_s count proportionally less, so a blip with a mistracked pitch cannot switch."""
     import numpy as np
 
-    m = np.zeros(n_frames)
-    p = int(pad * fps)
-    for s, e, _, other in phrases:
-        if other:
-            m[max(0, s - p):min(n_frames, e + p)] = 1.0
-    mask = np.interp(np.arange(n_samples) / SR, np.arange(n_frames) / fps, m)
-    k = max(1, int(fade * SR))
-    return np.clip(np.convolve(mask, np.ones(k) / k, mode="same"), 0, 1)
+    if not phrases or not ref_hz:
+        return [default_shift] * len(phrases)
+    ks = np.array(candidates)
+    meds = np.array([med for _, _, med, _ in phrases])
+    weight = np.minimum(1.0, np.array([(e - s) / fps for s, e, _, _ in phrases]) / full_weight_s)
+    emit = np.abs(12 * np.log2(meds[:, None] / ref_hz) + ks[None, :]) * weight[:, None]
+    emit += 0.01 * np.abs(ks - default_shift)[None, :]          # tie-break toward the song-wide shift
+    switch = switch_penalty * (ks[:, None] != ks[None, :])
+    cost, back = emit[0].copy(), []
+    for row in emit[1:]:
+        total = cost[:, None] + switch                       # [from, to]
+        back.append(total.argmin(0))
+        cost = total.min(0) + row
+    path = [int(cost.argmin())]
+    for b in reversed(back):
+        path.append(int(b[path[-1]]))
+    return [int(ks[i]) for i in reversed(path)]
+
+
+def shift_partition(phrases, labels, n_frames, fps, n_samples, default, fade=0.08):
+    """Per-sample masks {label: mask} that sum to 1 everywhere. Each gap between phrases is split
+    at its midpoint, and changes crossfade over `fade` s there, in silence, not mid-word."""
+    import numpy as np
+    from scipy.ndimage import uniform_filter1d
+
+    if not phrases:
+        return {default: np.ones(n_samples)}
+    order = list(dict.fromkeys(labels))
+    idx = np.zeros(n_frames, dtype=int)
+    for i, ((s, e, _, _), lab) in enumerate(zip(phrases, labels)):
+        a = 0 if i == 0 else (phrases[i - 1][1] + s) // 2
+        b = n_frames if i == len(phrases) - 1 else (e + phrases[i + 1][0]) // 2
+        idx[a:b] = order.index(lab)
+    t_samples, t_frames = np.arange(n_samples) / SR, np.arange(n_frames) / fps
+    width = max(1, int(round(fade * fps)))
+    return {lab: np.interp(t_samples, t_frames,
+                           uniform_filter1d((idx == j).astype(float), width, mode="nearest"))
+            for j, lab in enumerate(order)}
+
+
+def describe_sections(phrases, labels, fps):
+    fmt = lambda x: f"{int(x // 60)}:{x % 60:04.1f}"
+    out, start = [], 0
+    for i in range(1, len(labels) + 1):
+        if i == len(labels) or labels[i] != labels[start]:
+            lab = labels[start]
+            tag = "keep original" if lab == "keep" else f"{lab:+d}"
+            out.append(f"{fmt(phrases[start][0] / fps)}-{fmt(phrases[i - 1][1] / fps)} {tag}")
+            start = i
+    return ", ".join(out)
 
 
 def weighted_median_f0(phrases, want_other):
@@ -332,7 +396,12 @@ def main():
     ap.add_argument("--out", help="output path (.wav or .mp3). Default: output/<song>__<voice>.mp3 "
                     "(with __full suffix for --vocal-source full)")
     ap.add_argument("--octave", default="auto",
-                    help="main singer: 'auto' (0/+-12 from the voices' ranges) or a multiple of 12")
+                    help="'auto': whole-octave shift chosen per phrase, so each section sits in the "
+                         "user's range; 'song': one shift for the whole song (main singer) plus one for a "
+                         "duet partner; or a multiple of 12 for the main singer")
+    ap.add_argument("--switch-penalty", type=float, default=3.0,
+                    help="with --octave auto: semitones of pitch mismatch tolerated before the shift "
+                         "changes between neighbouring phrases (higher = fewer octave changes)")
     ap.add_argument("--transpose", type=int, default=0,
                     help="extra key change in semitones; the instrumental is shifted too (karaoke-style)")
     ap.add_argument("--steps", type=int, default=30, help="diffusion steps (quality vs speed; 30-50)")
@@ -363,6 +432,9 @@ def main():
                     help="limit on how far --level-match envelope may raise a section")
     ap.add_argument("--sep-device", choices=["auto", "cuda", "cpu"], default="auto")
     ap.add_argument("--vc-device", choices=["auto", "cuda", "cpu"], default="auto")
+    load_dotenv()
+    ap.add_argument("--engine", choices=ENGINES, default=os.environ.get("VC_ENGINE", "seedvc"),
+                    help="voice-conversion model for step 4 (default: $VC_ENGINE or seedvc)")
     args = ap.parse_args()
     if args.vocal_source == "full" and args.backing != "drop":
         ap.error("--vocal-source full already includes backing vocals; use --backing drop")
@@ -378,7 +450,8 @@ def main():
 
     song_name = os.path.splitext(os.path.basename(args.song))[0]
     voice_name = os.path.splitext(os.path.basename(args.voice))[0]
-    run_name = voice_name + ("__full" if args.vocal_source == "full" else "")
+    run_name = voice_name + ("__full" if args.vocal_source == "full" else "") + \
+        ("" if args.engine == "seedvc" else f"__{args.engine}")
     with open(args.song, "rb") as f:
         song_id = f"{song_name}_{hashlib.sha1(f.read()).hexdigest()[:8]}"
     song_dir = os.path.join(WORK_DIR, song_id)          # cached per song: reused for every user
@@ -439,7 +512,8 @@ def main():
         if name == "lead":
             lead_is_duet = any(o for *_, o in ph)
             main_hz, other_hz = weighted_median_f0(ph, False), weighted_median_f0(ph, True)
-            main_shift = octave_shift(main_hz, ref_hz) if args.octave == "auto" else int(args.octave)
+            fixed = args.octave not in ("auto", "song")
+            main_shift = int(args.octave) if fixed else octave_shift(main_hz, ref_hz)
             assert main_shift % 12 == 0, "--octave must be a multiple of 12; use --transpose for other keys"
             other_shift = octave_shift(other_hz, ref_hz) if other_hz else main_shift
             log(f"main singer {main_hz and round(main_hz)} Hz -> shift {main_shift:+d}; "
@@ -448,20 +522,27 @@ def main():
             others = [(s / fps, e / fps) for s, e, _, o in ph if o]
             if others:
                 log(f"duet phrases ({args.duet}): " + ", ".join(f"{fmt(a)}-{fmt(b)}" for a, b in others))
-        has_other = any(o for *_, o in ph)
-        plan[name] = {"mono": mono, "mask": phrase_mask(ph, len(f0), fps, n) if has_other else None}
-        variants = {"main": main_shift}
-        if has_other and args.duet == "convert" and other_shift != main_shift:
-            variants["other"] = other_shift
-        for var, shift in variants.items():
-            out_dir = os.path.join(run_dir, "vc", f"{name}_{var}")
+        keep_other = args.duet == "keep" and any(o for *_, o in ph)
+        if args.octave == "auto":
+            shifts = plan_octaves(ph, ref_hz, main_shift, fps, args.switch_penalty)
+        else:
+            shifts = [other_shift if o else main_shift for *_, o in ph]
+        labels = ["keep" if o and keep_other else k for (*_, o), k in zip(ph, shifts)]
+        if ph:
+            log(f"{name} octave plan: " + describe_sections(ph, labels, fps))
+        masks = shift_partition(ph, labels, len(f0), fps, n, default=main_shift)
+        plan[name] = {"masks": masks, "dirs": {}}
+        for shift in sorted(k for k in masks if k != "keep"):
+            out_dir = os.path.join(run_dir, "vc", f"{name}_shift{shift:+d}")
             job = {"source": mono, "target": ref, "output_dir": out_dir,
                    "semitones": shift + args.transpose, "steps": args.steps, "cfg": args.cfg,
                    "ref_sha1": hashlib.sha1(open(ref, "rb").read()).hexdigest()}
-            plan[name][var] = out_dir
+            if args.engine != "seedvc":     # keeps existing Seed-VC cache stamps valid
+                job["engine"] = args.engine
+            plan[name]["dirs"][shift] = out_dir
             stamp = os.path.join(out_dir, "job.json")
             if glob.glob(os.path.join(out_dir, "*.wav")) and os.path.exists(stamp) and json.load(open(stamp)) == job:
-                log(f"re-using cached conversion {name}_{var}")
+                log(f"re-using cached conversion {name} shift {shift:+d}")
                 continue
             shutil.rmtree(out_dir, ignore_errors=True)
             jobs.append(job)
@@ -469,7 +550,12 @@ def main():
     if jobs:
         jobs_file = os.path.join(run_dir, "vc_jobs.json")
         json.dump(jobs, open(jobs_file, "w"), indent=2)
-        run([sys.executable, os.path.join(ROOT, "vc_batch.py"), jobs_file], env=child_env(vc_dev), cwd=SEEDVC_DIR)
+        if args.engine == "samoye":
+            run([SAMOYE_PYTHON, os.path.join(ROOT, "samoye_batch.py"), jobs_file],
+                env=child_env(vc_dev), cwd=SAMOYE_DIR)
+        else:
+            run([sys.executable, os.path.join(ROOT, "vc_batch.py"), jobs_file],
+                env=child_env(vc_dev), cwd=SEEDVC_DIR)
         for job in jobs:
             json.dump(job, open(os.path.join(job["output_dir"], "job.json"), "w"))
 
@@ -489,17 +575,11 @@ def main():
         target_level = rms(load_st(tracks[name]["dry"]))
         if name == "backing":
             target_level *= 10 ** (args.backing_gain_db / 20)
-        conv = vc_out(p["main"])
-        conv *= target_level / rms(conv)
-        if p["mask"] is not None:
-            if "other" in p:
-                alt = vc_out(p["other"])
-                alt *= target_level / rms(alt)
-                conv = conv * (1 - p["mask"]) + alt * p["mask"]
-            elif args.duet == "keep":
-                conv = conv * (1 - p["mask"])
-                orig_keep += load_st(tracks[name]["wet"]) * p["mask"]
-        dry_vocals += conv
+        for shift, d in p["dirs"].items():
+            conv = vc_out(d)
+            dry_vocals += conv * (target_level / rms(conv)) * p["masks"][shift]
+        if "keep" in p["masks"]:
+            orig_keep += load_st(tracks[name]["wet"]) * p["masks"]["keep"]
     if args.backing == "keep":
         orig_keep += load_st(tracks["backing"]["wet"])
 

@@ -1,5 +1,6 @@
 __pycache__/
 seed-vc/
+samoye-svc/
 models/
 work/
 output/
@@ -8,3 +9,6 @@ voices/
 *.wav
 .venv/
 backend/data/
+.claude/skills/
+.agents/skills/
+.env

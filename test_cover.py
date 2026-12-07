@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -5,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import soundfile as sf
 
-from cover import SR, finish_vocals, prepare_vocal_tracks
+from cover import SR, load_dotenv, finish_vocals, plan_octaves, prepare_vocal_tracks, shift_partition
 
 
 class VocalSourceTests(unittest.TestCase):
@@ -81,6 +82,60 @@ class VocalBalanceTests(unittest.TestCase):
         wet, _ = sf.read(self.tmp.name + "/vocals_reverb.wav")
         np.testing.assert_allclose(wet.T, result, atol=1e-7)
         self.assertGreater(np.max(np.abs(wet)), 1)
+
+
+class OctavePlanTests(unittest.TestCase):
+    @staticmethod
+    def phrases(meds):
+        return [(i * 100, i * 100 + 80, m, False) for i, m in enumerate(meds)]
+
+    def test_verses_and_choruses_an_octave_apart_get_separate_shifts(self):
+        # "What Makes You Beautiful": verses ~170-190 Hz, choruses ~330 Hz, user sings ~146 Hz.
+        meds = [167, 172, 165, 334, 330, 340, 188, 185, 330, 335]
+        self.assertEqual(plan_octaves(self.phrases(meds), 146, -12, 50),
+                         [0, 0, 0, -12, -12, -12, 0, 0, -12, -12])
+
+    def test_single_borderline_phrase_does_not_flip(self):
+        meds = [330, 335, 250, 330, 340]   # one lower line inside a chorus
+        self.assertEqual(plan_octaves(self.phrases(meds), 146, -12, 50), [-12] * 5)
+
+    def test_short_blip_with_wild_pitch_does_not_switch(self):
+        ph = [(0, 80, 385, True), (100, 105, 900, True), (120, 200, 380, True)]   # 0.1 s blip
+        self.assertEqual(plan_octaves(ph, 166, -12, 50), [-12, -12, -12])
+
+    def test_whole_song_in_range_is_unshifted(self):
+        self.assertEqual(plan_octaves(self.phrases([150, 160, 140]), 146, 0, 50), [0, 0, 0])
+
+    def test_partition_sums_to_one_and_switches_in_the_gap(self):
+        fps, n_frames = 50, 300
+        ph = [(0, 100, 170, False), (150, 300, 330, False)]
+        masks = shift_partition(ph, [0, -12], n_frames, fps, n_frames * SR // fps, default=0)
+        total = masks[0] + masks[-12]
+        np.testing.assert_allclose(total, 1, atol=1e-9)
+        self.assertEqual(masks[0][int(1.5 * SR)], 1)      # inside phrase 1
+        self.assertEqual(masks[-12][int(3.5 * SR)], 1)    # inside phrase 2
+        self.assertAlmostEqual(masks[0][int(2.5 * SR)], 0.5, places=2)   # gap midpoint
+
+    def test_no_phrases_uses_default_shift(self):
+        masks = shift_partition([], [], 10, 50, 1000, default=-12)
+        self.assertEqual(list(masks), [-12])
+
+
+class EngineSwitchTests(unittest.TestCase):
+    def test_dotenv_sets_engine_without_overriding_real_environment(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False) as f:
+            f.write("# comment\nVC_ENGINE='samoye'\n")
+        with patch.dict("os.environ", {}, clear=True):
+            load_dotenv(f.name)
+            self.assertEqual(os.environ["VC_ENGINE"], "samoye")
+        with patch.dict("os.environ", {"VC_ENGINE": "seedvc"}, clear=True):
+            load_dotenv(f.name)
+            self.assertEqual(os.environ["VC_ENGINE"], "seedvc")
+
+    def test_missing_dotenv_is_ignored(self):
+        with patch.dict("os.environ", {}, clear=True):
+            load_dotenv("/nonexistent/.env")
+            self.assertNotIn("VC_ENGINE", os.environ)
 
 
 if __name__ == "__main__":
