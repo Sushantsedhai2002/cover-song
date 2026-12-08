@@ -357,6 +357,8 @@ def main():
                     help="speaker similarity above which high phrases are treated as the main singer")
     ap.add_argument("--reverb", type=float, default=0.25, help="reverb amount on new vocals (0 = dry)")
     ap.add_argument("--vocal-gain-db", type=float, default=0.0)
+    ap.add_argument("--mp3-bitrate", default="320k",
+                    help="bitrate when --out is .mp3 (the web worker uses 128k: smaller downloads on mobile data)")
     ap.add_argument("--level-match", choices=["envelope", "global"], default="envelope",
                     help="envelope (default): new vocals follow the original vocal level over time; "
                          "global: one overall gain, matched to the separated lead")
@@ -532,7 +534,7 @@ def main():
     if out.lower().endswith(".wav"):
         shutil.copy(mix_wav, out)
     else:
-        run(["ffmpeg", "-loglevel", "error", "-y", "-i", mix_wav, "-b:a", "320k", out])
+        run(["ffmpeg", "-loglevel", "error", "-y", "-i", mix_wav, "-b:a", args.mp3_bitrate, out])
     log(f"done -> {out}")
     log(f"vocals only -> {os.path.join(run_dir, 'vocals_only.wav')}")
 

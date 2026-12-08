@@ -52,9 +52,14 @@ class WorkerConfig:
     python: str = sys.executable
     timeout: int = 30 * 60
     tmp_dir: str | None = None
+    # Most listeners are on phones and mobile data: 128 kbit/s is ~1 MB a minute instead of 2.4.
+    mp3_bitrate: str = "128k"
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
+        bitrate = os.environ.get("WORKER_MP3_BITRATE", "128k")
+        if not re.fullmatch(r"(6[4-9]|[7-9][0-9]|[12][0-9]{2}|3[01][0-9]|320)k", bitrate):
+            raise WorkerError("WORKER_MP3_BITRATE must be between 64k and 320k")
         origins = {o.strip().rstrip("/") for o in os.environ.get("WORKER_ALLOWED_ORIGINS", "").split(",") if o.strip()}
         if not origins:
             raise WorkerError("WORKER_ALLOWED_ORIGINS is not set")
@@ -65,6 +70,7 @@ class WorkerConfig:
             python=os.environ.get("WORKER_PYTHON", sys.executable),
             timeout=int(os.environ.get("WORKER_JOB_TIMEOUT", 30 * 60)),
             tmp_dir=os.environ.get("WORKER_TMP") or None,
+            mp3_bitrate=bitrate,
         )
 
 
@@ -166,7 +172,7 @@ def run_cover(config: WorkerConfig, song: Path, reference: Path, output: Path, r
                "--out", str(output), "--run-dir", str(run_dir),
                # Isolated, de-reverbed lead (cover.py's default): stacked backing vocals in the full
                # stem made Seed-VC sound robotic. Lines the splitter calls backing are lost (see README).
-               "--vocal-source", "lead"]
+               "--vocal-source", "lead", "--mp3-bitrate", config.mp3_bitrate]
     tail: deque[str] = deque(maxlen=40)
     process = subprocess.Popen(command, cwd=config.cover_script.parent, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)

@@ -1,8 +1,11 @@
 # Backend API. Build from the repo root: docker build -f backend/Dockerfile .
 FROM python:3.12-slim
 
+# Noto fonts: share videos draw Latin and Devanagari text with libass. The font cache is built
+# here because the container's filesystem is read-only at runtime.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg \
+ && apt-get install -y --no-install-recommends ffmpeg fonts-noto-core fontconfig \
+ && fc-cache -f \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /app app \
  && mkdir -p /data && chown app /data
@@ -11,7 +14,9 @@ WORKDIR /app
 COPY backend/requirements.txt backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY backend/__init__.py backend/audio.py backend/catalog.py backend/config.py backend/db.py \
-     backend/dispatch.py backend/jobs.py backend/main.py backend/security.py backend/turnstile.py backend/
+     backend/dispatch.py backend/jobs.py backend/main.py backend/security.py backend/sharevideo.py \
+     backend/turnstile.py backend/voicecheck.py backend/
+# Includes catalog/guides/ (tools/make_guides.py) and catalog/lyrics/ when present.
 COPY catalog catalog
 
 USER app

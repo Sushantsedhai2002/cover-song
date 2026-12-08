@@ -3,7 +3,7 @@ import argparse
 import subprocess
 
 parser = argparse.ArgumentParser()
-for flag in ("--song", "--voice", "--out", "--run-dir", "--vocal-source", "--reverb"):
+for flag in ("--song", "--voice", "--out", "--run-dir", "--vocal-source", "--reverb", "--mp3-bitrate"):
     parser.add_argument(flag)
 args = parser.parse_args()
 print("[cover] $ python cover.py --_sep model song.wav", flush=True)

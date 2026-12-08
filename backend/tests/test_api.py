@@ -38,7 +38,7 @@ def test_security_headers(client):
     assert response.headers["x-frame-options"] == "DENY"
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store"
-    assert response.json() == {"songs": [{"id": "test_song", "title": "Test Song", "artist": "Tester"}]}
+    assert response.json() == {"songs": [{"id": "test_song", "title": "Test Song", "artist": "Tester", "guide": None}]}
 
 
 def test_unknown_host_rejected(client):
@@ -47,7 +47,7 @@ def test_unknown_host_rejected(client):
 
 def test_api_docs_disabled_and_unknown_routes_404(client):
     assert client.get("/docs").status_code == 404
-    assert client.get("/api/nope").json() == {"error": "Not found."}
+    assert client.get("/api/nope").json() == {"error": "Not found.", "code": "not_found"}
 
 
 def test_production_requires_secrets():

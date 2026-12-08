@@ -10,6 +10,8 @@ import wave
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import voicecheck
+
 SAMPLE_RATE = 44100
 # Demuxers browsers and phones produce: WebM/Opus, MP4/AAC (Safari), Ogg, WAV, MP3, FLAC.
 FORMATS = "wav,mp3,flac,mov,mp4,m4a,matroska,webm,ogg,aac"
@@ -29,7 +31,12 @@ _LIMITED_EXEC = (
 
 
 class AudioError(ValueError):
-    """A user-facing reason the recording cannot be used."""
+    """A user-facing reason the recording cannot be used. The code lets the browser translate it."""
+
+    def __init__(self, message: str, code: str, **params):
+        super().__init__(message)
+        self.code = code
+        self.params = params
 
 
 @dataclass
@@ -53,22 +60,41 @@ def decode_reference(source: Path, target: Path, *, min_seconds: float, max_seco
                                 stderr=subprocess.PIPE, timeout=DECODE_TIMEOUT, start_new_session=True)
     except subprocess.TimeoutExpired as error:
         target.unlink(missing_ok=True)
-        raise AudioError("This recording took too long to read. Try a shorter clip.") from error
+        raise AudioError("This recording took too long to read. Try a shorter clip.", "decode_timeout") from error
     if result.returncode != 0 or not target.is_file():
         target.unlink(missing_ok=True)
-        raise AudioError("We couldn't read this audio. Record in the browser or choose a WAV, MP3, M4A or WebM file.")
+        raise AudioError("We couldn't read this audio. Record in the browser or choose a WAV, MP3, M4A or WebM file.",
+                         "unreadable")
     try:
         info = analyse(target)
     except (wave.Error, EOFError) as error:
         target.unlink(missing_ok=True)
-        raise AudioError("We couldn't read this audio. Try recording again.") from error
+        raise AudioError("We couldn't read this audio. Try recording again.", "unreadable") from error
     if info.seconds < min_seconds:
         target.unlink(missing_ok=True)
-        raise AudioError(f"Your recording is {info.seconds:.1f} seconds long. Sing for at least {min_seconds} seconds.")
+        raise AudioError(f"Your recording is {info.seconds:.1f} seconds long. Sing for at least {min_seconds} seconds.",
+                         "too_short", seconds=round(info.seconds, 1), min=min_seconds)
     if info.rms_dbfs < SILENCE_DBFS:
         target.unlink(missing_ok=True)
-        raise AudioError("We couldn't hear any singing. Check your microphone and sing a little louder.")
+        raise AudioError("We couldn't hear any singing. Check your microphone and sing a little louder.", "silent")
+    check_singing(target)
     return info
+
+
+def check_singing(path: Path) -> None:
+    """Reject takes that would waste GPU time on a poor cover: speech, or almost no clear voice."""
+    try:
+        stats = voicecheck.singing_stats(path)
+    except (wave.Error, ValueError, MemoryError):
+        return  # the decoder already accepted it; let the pipeline decide
+    if stats.too_little_voice:
+        path.unlink(missing_ok=True)
+        raise AudioError("We couldn't hear a clear singing voice. Sing the melody out loud, close to the "
+                         "microphone, without music playing from a speaker.", "no_singing")
+    if stats.looks_like_speech:
+        path.unlink(missing_ok=True)
+        raise AudioError("That sounded like talking. Sing it: hold the notes the way you would in the song.",
+                         "sounds_like_speech")
 
 
 def analyse(path: Path) -> Reference:

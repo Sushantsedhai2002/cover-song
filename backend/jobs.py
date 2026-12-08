@@ -27,12 +27,21 @@ ROW_RETENTION = 30 * DAY
 MSG_FAILED = "Something went wrong while making your cover. Please try again."
 MSG_TIMEOUT = "Your cover took too long to make. Please try again."
 MSG_BUSY = "The studio was too busy to start your cover. Please try again later."
+MSG_RESTARTED = "The studio restarted while making your cover. Please try again."
+MSG_SONG_GONE = "This song is no longer available."
+# Job errors are stored as English text; the code lets the browser show them in Nepali.
+ERROR_CODES = {MSG_FAILED: "job_failed", MSG_TIMEOUT: "job_timeout", MSG_BUSY: "job_busy",
+               MSG_RESTARTED: "job_restarted", MSG_SONG_GONE: "song_gone"}
+
+# Until enough covers have finished to measure it, assume a cover takes this long on the GPU.
+DEFAULT_JOB_SECONDS = 240.0
 
 
 class QuotaError(Exception):
-    def __init__(self, message: str, retry_after: int):
+    def __init__(self, message: str, retry_after: int, code: str):
         super().__init__(message)
         self.retry_after = retry_after
+        self.code = code
 
 
 class JobStore:
@@ -42,6 +51,7 @@ class JobStore:
         self.songs = songs
         # Quota checks and inserts are serialised: one backend process owns the queue.
         self.create_lock = threading.Lock()
+        self._job_seconds = (0.0, DEFAULT_JOB_SECONDS)  # (measured at, typical GPU seconds per cover)
         (settings.data_dir / "jobs").mkdir(parents=True, exist_ok=True, mode=0o700)
         (settings.data_dir / "tmp").mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -55,6 +65,9 @@ class JobStore:
     def result_path(self, job_id: str) -> Path:
         return self.dir(job_id) / "cover.mp3"
 
+    def video_path(self, job_id: str) -> Path:
+        return self.dir(job_id) / "share.mp4"
+
     # ------------------------------------------------------------------ quotas
     def check_quota(self, session_key: str, ip_key: str, now: float | None = None) -> None:
         s = self.settings
@@ -67,18 +80,20 @@ class JobStore:
                 return db.scalar(query) or 0
 
             if count(Job.session_key == session_key, Job.status.in_(ACTIVE)) >= s.max_active_per_session:
-                raise QuotaError("You already have a cover in progress. Wait for it to finish first.", 60)
+                raise QuotaError("You already have a cover in progress. Wait for it to finish first.", 60, "active_session")
             if count(Job.ip_key == ip_key, Job.status.in_(ACTIVE)) >= s.max_active_per_ip:
-                raise QuotaError("Too many covers are in progress from your network. Please wait a little.", 120)
+                raise QuotaError("Too many covers are in progress from your network. Please wait a little.", 120,
+                                 "active_ip")
             if count(Job.ip_key == ip_key, since=now - HOUR) >= s.ip_hourly_limit:
-                raise QuotaError("You've made a lot of covers this hour. Please try again later.", HOUR)
+                raise QuotaError("You've made a lot of covers this hour. Please try again later.", HOUR, "hourly_limit")
             if (count(Job.ip_key == ip_key, since=now - DAY) >= s.ip_daily_limit
                     or count(Job.session_key == session_key, since=now - DAY) >= s.session_daily_limit):
-                raise QuotaError("You've reached today's cover limit. Please come back tomorrow.", 6 * HOUR)
+                raise QuotaError("You've reached today's cover limit. Please come back tomorrow.", 6 * HOUR, "daily_limit")
             if count(since=now - DAY) >= s.global_daily_limit:
-                raise QuotaError("The studio has reached today's limit. Please come back tomorrow.", 6 * HOUR)
+                raise QuotaError("The studio has reached today's limit. Please come back tomorrow.", 6 * HOUR,
+                                 "global_limit")
             if count(Job.status == "queued") >= s.max_queued:
-                raise QuotaError("The studio is very busy right now. Please try again in a few minutes.", 300)
+                raise QuotaError("The studio is very busy right now. Please try again in a few minutes.", 300, "queue_full")
 
     def create(self, *, session_key: str, ip_key: str, song: Song, reference: Path, seconds: float) -> dict:
         """Atomically re-check quotas, then move the decoded reference into a new job."""
@@ -114,27 +129,58 @@ class JobStore:
                               .order_by(Job.created_at.desc()).limit(limit)).all()
             return [self.public(job, db=db) for job in jobs]
 
+    def typical_job_seconds(self, db) -> float:
+        """Median dispatch-to-finish time of the last 20 covers, re-measured once a minute."""
+        measured_at, seconds = self._job_seconds
+        now = time.time()
+        if now - measured_at < 60:
+            return seconds
+        rows = db.execute(select(Job.dispatched_at, Job.finished_at)
+                          .where(Job.status.in_(("completed", "expired")), Job.dispatched_at.is_not(None))
+                          .order_by(Job.finished_at.desc()).limit(20)).all()
+        durations = sorted(f - d for d, f in rows if f and d and f > d)
+        if len(durations) >= 3:
+            seconds = durations[len(durations) // 2]
+        self._job_seconds = (now, seconds)
+        return seconds
+
+    def eta_seconds(self, db, job: Job, position: int | None) -> int | None:
+        """Rough time until the cover is ready, shown as "about N minutes"."""
+        typical = self.typical_job_seconds(db)
+        if job.status == "queued" and position:
+            rounds = (position - 1) // max(1, self.settings.max_concurrent_jobs) + 1
+            return int(rounds * typical + typical / 2)  # wait for slots, then its own run
+        if job.status in ("dispatched", "processing"):
+            elapsed = time.time() - (job.dispatched_at or time.time())
+            return int(max(20.0, typical - elapsed))
+        return None
+
     def public(self, job: Job, db=None) -> dict:
+        if db is None:
+            with self.sessions() as owned:
+                return self.public(job, db=owned)
         song = self.songs.get(job.song_id)
+        error = job.error if job.status == "failed" else None
         data = {
             "id": job.id,
             "song": song.public() if song else {"id": job.song_id, "title": job.song_id, "artist": ""},
             "status": job.status,
             "stage": job.stage if job.status in ACTIVE else None,
-            "error": job.error if job.status == "failed" else None,
+            "error": error,
+            "error_code": ERROR_CODES.get(error or "", "job_failed") if error else None,
             "created_at": job.created_at,
             "finished_at": job.finished_at,
             "audio_url": f"/api/jobs/{job.id}/audio" if job.status == "completed" else None,
             "expires_at": (job.finished_at + self.settings.result_retention_hours * HOUR)
             if job.status == "completed" and job.finished_at else None,
+            "audio_bytes": job.result_bytes if job.status == "completed" else None,
             "queue_position": None,
+            "eta_seconds": None,
         }
         if job.status == "queued":
-            if db is None:
-                with self.sessions() as owned:
-                    data["queue_position"] = self._position(owned, job)
-            else:
-                data["queue_position"] = self._position(db, job)
+            data["queue_position"] = self._position(db, job)
+        if job.status in ACTIVE:
+            data["eta_seconds"] = self.eta_seconds(db, job, data["queue_position"])
         return data
 
     @staticmethod
@@ -225,7 +271,7 @@ class Scheduler:
         with self.store.sessions() as db:
             stranded = db.scalars(select(Job.id).where(Job.status.in_(("dispatched", "processing")))).all()
         for job_id in stranded:
-            self.store.fail(job_id, "The studio restarted while making your cover. Please try again.")
+            self.store.fail(job_id, MSG_RESTARTED)
 
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
@@ -272,7 +318,7 @@ class Scheduler:
                 break
             payload = self.payload(job, now)
             if payload is None:
-                store.fail(job.id, "This song is no longer available.")
+                store.fail(job.id, MSG_SONG_GONE)
                 continue
             try:
                 remote_id = self.dispatcher.submit(job.id, payload)

@@ -11,3 +11,11 @@ backend/data/
 .claude/skills/
 .agents/skills/
 .env
+
+# Sing-along clips cut from the songs (tools/make_guides.py); copyrighted audio stays out of git.
+catalog/guides/
+
+# SaMoye-SVC experiment: model checkout, weights and venv (~12 GB), its runner scripts and outputs.
+samoye-svc/
+experiments/samoye/
+output_samoye/

@@ -3,16 +3,15 @@ import type { Job, Song, StudioConfig } from "./api";
 import { ACTIVE, ApiError, api } from "./api";
 import { ResultCard } from "./components/ResultCard";
 import { VoiceStep } from "./components/VoiceStep";
+import type { MessageKey } from "./i18n";
+import { useI18n } from "./i18n";
 import { Turnstile } from "./Turnstile";
 import type { Take } from "./useRecorder";
 
 type Message = { text: string; error: boolean };
 
-const STATUS_LABEL: Record<string, string> = {
-  queued: "queued", dispatched: "starting", processing: "creating", completed: "ready", failed: "failed", expired: "expired",
-};
-
 export default function App() {
+  const { t, lang, setLang, errorText } = useI18n();
   const [config, setConfig] = useState<StudioConfig | null>(null);
   const [songs, setSongs] = useState<Song[]>([]);
   const [fatal, setFatal] = useState<string | null>(null);
@@ -26,8 +25,12 @@ export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [current, setCurrent] = useState<Job | null>(null);
   const pollTimer = useRef<number | undefined>(undefined);
+  const resultRef = useRef<HTMLElement>(null);
 
   const setMessage = useCallback((text: string, error = false) => setMessageState({ text, error }), []);
+
+  // Status lines are stored as text: drop the old-language one when the language changes.
+  useEffect(() => setMessage(""), [lang, setMessage]);
 
   const refreshJobs = useCallback(async () => {
     const list = await api.jobs();
@@ -46,7 +49,7 @@ export default function App() {
         if (songList.length) setSongId((id) => id || songList[0].id);
         setCurrent(jobList.find((job) => ACTIVE.has(job.status)) ?? jobList[0] ?? null);
       } catch (error) {
-        setFatal(error instanceof Error ? error.message : "The studio is unavailable right now.");
+        setFatal(error instanceof ApiError ? errorText(error) : t("unavailable"));
       }
     })();
   }, [refreshJobs]);
@@ -91,14 +94,18 @@ export default function App() {
   async function submit() {
     if (!take || !canSubmit) return;
     setSubmitting(true);
-    setMessage("Uploading your recording…");
+    setMessage(t("uploadingMsg"));
     try {
       const job = await api.create(songId, take.blob, token);
       setCurrent(job);
       setJobs((list) => [job, ...list.filter((item) => item.id !== job.id)]);
-      setMessage("Your cover is on its way. It usually takes a few minutes.");
+      setMessage(t("queuedMsg"));
+      // On phones the result card is below the form: bring it into view.
+      if (window.matchMedia("(max-width: 760px)").matches) {
+        window.setTimeout(() => resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 150);
+      }
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Something went wrong. Please try again.", true);
+      setMessage(errorText(error), true);
     } finally {
       setSubmitting(false);
       if (needsToken) setTurnstileReset((n) => n + 1); // tokens are single-use
@@ -106,30 +113,37 @@ export default function App() {
   }
 
   async function remove(job: Job) {
-    if (!window.confirm(`Delete your cover of “${job.song.title}”? This can't be undone.`)) return;
+    if (!window.confirm(t("deleteConfirm", { title: job.song.title }))) return;
     try {
       await api.remove(job.id);
       const list = await refreshJobs();
       setCurrent(list[0] ?? null);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Couldn't delete that cover.", true);
+      setMessage(error instanceof ApiError ? errorText(error) : t("deleteFailed"), true);
     }
   }
 
-  const submitLabel = submitting ? "Uploading…" : busy ? "Your cover is in progress" : "Create my cover";
+  const submitLabel = submitting ? t("submitting") : busy ? t("inProgress") : t("submit");
+  const song = songs.find((item) => item.id === songId) ?? null;
 
   return (
     <div className="shell">
       <header className="topbar">
         <a className="brand" href="/" aria-label="Cover Studio home"><span className="brand-icon">c.</span> cover studio</a>
-        <span className="live-badge"><span className="dot" /> Beta</span>
+        <div className="topbar-actions">
+          <button type="button" className="lang-toggle" lang={lang === "ne" ? "en" : "ne"}
+            aria-label={t("switchLabel")} onClick={() => setLang(lang === "ne" ? "en" : "ne")}>
+            {t("switchTo")}
+          </button>
+          <span className="live-badge"><span className="dot" /> {t("beta")}</span>
+        </div>
       </header>
 
       <main>
         <section className="intro">
-          <p className="eyebrow">A LITTLE VOICE. A WHOLE NEW VERSION.</p>
-          <h1>Your favorite song.<br /><span>Your voice.</span></h1>
-          <p className="intro-copy">Pick a track, sing for a few seconds, and hear it sung back in your voice.</p>
+          <p className="eyebrow">{t("eyebrow")}</p>
+          <h1>{t("h1a")}<br /><span>{t("h1b")}</span></h1>
+          <p className="intro-copy">{t("intro")}</p>
         </section>
 
         {fatal ? (
@@ -137,9 +151,9 @@ export default function App() {
         ) : (
           <div className="studio-grid">
             <section className="card creation" aria-label="Create a cover">
-              <div className="step-heading"><span className="step">01</span><h2>Pick your track</h2></div>
+              <div className="step-heading"><span className="step">01</span><h2>{t("step1")}</h2></div>
               <div className="song-list" role="radiogroup" aria-label="Song">
-                {!config && <p className="hint">Loading songs…</p>}
+                {!config && <p className="hint">{t("loadingSongs")}</p>}
                 {songs.map((song) => (
                   <label key={song.id} className={`song${songId === song.id ? " selected" : ""}`}>
                     <input type="radio" name="song" value={song.id} checked={songId === song.id}
@@ -151,9 +165,10 @@ export default function App() {
               </div>
 
               <div className="divider" />
-              <div className="step-heading"><span className="step">02</span><h2>Add your voice</h2></div>
+              <div className="step-heading"><span className="step">02</span><h2>{t("step2")}</h2></div>
               {config && (
                 <VoiceStep
+                  song={song}
                   take={take}
                   minSeconds={config.min_reference_seconds}
                   maxSeconds={config.max_reference_seconds}
@@ -167,7 +182,7 @@ export default function App() {
               <div className="divider" />
               <label className="consent">
                 <input type="checkbox" checked={consent} disabled={submitting} onChange={(e) => setConsent(e.target.checked)} />
-                <span>This is my own voice, and I'm using it to make a cover for myself.</span>
+                <span>{t("consent")}</span>
               </label>
               {config?.turnstile_site_key && (
                 <Turnstile
@@ -175,36 +190,36 @@ export default function App() {
                   action={config.turnstile_action}
                   resetSignal={turnstileReset}
                   onToken={setToken}
-                  onError={(text) => setMessage(text, true)}
+                  language={lang === "en" ? "en" : "auto"}
+                  onError={(code) => setMessage(errorText({ code }), true)}
                 />
               )}
               <button className="primary-button" type="button" disabled={!canSubmit} onClick={submit}>
                 {submitLabel} <span aria-hidden="true">↗</span>
               </button>
               <p className="footnote">
-                No account needed. Your recording is deleted as soon as your cover is made,
-                and covers are deleted after {config ? Math.round(config.result_retention_hours / 24) : 3} days.
+                {t("footnote", { days: config ? Math.round(config.result_retention_hours / 24) : 3 })}
               </p>
               <p className={`message${message.error ? " error" : ""}`} role="status" aria-live="polite">{message.text}</p>
             </section>
 
-            <aside className="right-column">
-              <ResultCard job={current} onDelete={remove} />
+            <aside className="right-column" ref={resultRef}>
+              <ResultCard job={current} shareLengths={config?.share_lengths ?? [15, 30, 60]} onDelete={remove} />
               <section className="history-section" aria-labelledby="history-title">
                 <div className="section-heading">
-                  <h2 id="history-title">Your covers</h2>
+                  <h2 id="history-title">{t("historyTitle")}</h2>
                   <button type="button" className="text-button"
-                    onClick={() => refreshJobs().catch((e: Error) => setMessage(e.message, true))}>Refresh</button>
+                    onClick={() => refreshJobs().catch((e: unknown) => setMessage(errorText(e), true))}>{t("refresh")}</button>
                 </div>
                 {jobs.length === 0 ? (
-                  <p className="hint">Covers you make in this browser show up here.</p>
+                  <p className="hint">{t("historyEmpty")}</p>
                 ) : (
                   <ul className="history">
                     {jobs.map((job) => (
                       <li key={job.id}>
                         <button type="button" className={current?.id === job.id ? "active" : ""} onClick={() => setCurrent(job)}>
                           <span>{job.song.title}</span>
-                          <span>{STATUS_LABEL[job.status]} · {new Date(job.created_at * 1000).toLocaleDateString()}</span>
+                          <span>{t(`status.${job.status}` as MessageKey)} · {new Date(job.created_at * 1000).toLocaleDateString(lang === "ne" ? "ne-NP" : undefined)}</span>
                         </button>
                       </li>
                     ))}
@@ -216,7 +231,7 @@ export default function App() {
         )}
       </main>
       <footer>
-        <span>Covers are for personal listening. Please don't share them as the original artist's work.</span>
+        <span>{t("footer")}</span>
         <span>COVER STUDIO</span>
       </footer>
     </div>

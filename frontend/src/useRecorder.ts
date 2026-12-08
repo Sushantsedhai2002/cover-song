@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export type Take = { blob: Blob; seconds: number | null; name: string };
+/** name: the uploaded file's name; recordings have kind instead, labelled in the current language. */
+export type Take = { blob: Blob; seconds: number | null; name: string; kind?: "singalong" | "recording" };
 
 type State = "idle" | "starting" | "recording";
 
 const MIME_TYPES = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
 
+/** Error codes, translated by i18n.tsx as err.<code>. */
+export type RecorderError = "no_recorder" | "mic_blocked" | "mic_failed" | "recording_stopped";
+
 /** Microphone recording with a hard maximum length. */
-export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, onError: (message: string) => void) {
+export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, onError: (code: RecorderError) => void) {
   const [state, setState] = useState<State>("idle");
   const [elapsed, setElapsed] = useState(0);
   const recorder = useRef<MediaRecorder | null>(null);
@@ -28,10 +32,11 @@ export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, on
     release();
   }, [release]);
 
-  const start = useCallback(async () => {
+  /** Resolves true once recording is running, false if the microphone could not be opened. */
+  const start = useCallback(async (): Promise<boolean> => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      callbacks.current.onError("Recording isn't available in this browser. You can upload an audio file instead.");
-      return;
+      callbacks.current.onError("no_recorder");
+      return false;
     }
     setState("starting");
     try {
@@ -43,11 +48,9 @@ export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, on
       release();
       setState("idle");
       callbacks.current.onError(
-        error instanceof DOMException && error.name === "NotAllowedError"
-          ? "Microphone access was blocked. Allow it in your browser settings, or upload an audio file."
-          : "We couldn't open your microphone. Check your input device, or upload an audio file.",
+        error instanceof DOMException && error.name === "NotAllowedError" ? "mic_blocked" : "mic_failed",
       );
-      return;
+      return false;
     }
     const mimeType = MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type));
     const active = new MediaRecorder(stream.current, mimeType ? { mimeType } : undefined);
@@ -58,7 +61,7 @@ export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, on
     };
     active.onerror = () => {
       failed = true;
-      callbacks.current.onError("Recording stopped unexpectedly. Please try again.");
+      callbacks.current.onError("recording_stopped");
       stop();
     };
     active.onstop = () => {
@@ -69,7 +72,7 @@ export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, on
         callbacks.current.onTake({
           blob: new Blob(chunks, { type: active.mimeType || mimeType || "audio/webm" }),
           seconds,
-          name: "Your recording",
+          name: "",
         });
       }
     };
@@ -83,6 +86,7 @@ export function useRecorder(maxSeconds: number, onTake: (take: Take) => void, on
       setElapsed(seconds);
       if (seconds >= maxSeconds) stop();
     }, 100);
+    return true;
   }, [maxSeconds, release, stop]);
 
   useEffect(() => () => stop(), [stop]);

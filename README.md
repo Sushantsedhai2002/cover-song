@@ -18,16 +18,36 @@ Browser ──HTTPS──▶ Caddy (TLS, static frontend, security headers)
 | `backend/` | FastAPI API, job store and scheduler, upload validation, tests |
 | `worker/` | RunPod Serverless handler and its Docker image; also runs locally |
 | `catalog/songs.json` | The songs users can pick (id, title, artist, file name) |
+| `catalog/guides/` | Sing-along clips per song, made by `tools/make_guides.py` (not in git: cut from the songs) |
+| `catalog/lyrics/` | Optional timed lyrics, `<song id>.lrc` (see below) |
+| `tools/make_guides.py` | Picks each song's clearest sung stretch and cuts its sing-along clips |
 | `deploy/` | Caddyfile, web image, docker-compose, `.env.example` |
 | `cover.py`, `vc_batch.py` | The conversion pipeline (unchanged CLI) |
 
 ## How a cover is made
 
-1. The browser gets an anonymous session cookie from `/api/config`, records 5–30 s of singing (or uploads a file), and solves Cloudflare Turnstile.
-2. `POST /api/jobs` checks the request origin, Turnstile and quotas, then decodes the audio with ffmpeg into a mono WAV. Recordings that are too short or silent are rejected here, before any GPU time is spent. The job is stored as `queued`.
+1. The browser gets an anonymous session cookie from `/api/config` and records 5–30 s of singing, or takes an uploaded file. By default the user sings along with the song itself: they listen to the song's guide clip, then sing it. With headphones on, the karaoke clip plays during the take; without them they sing unaccompanied, so the music does not leak into the recording. Then they solve Cloudflare Turnstile.
+2. `POST /api/jobs` checks the request origin, Turnstile and quotas, then decodes the audio with ffmpeg into a mono WAV. Before any GPU time is spent, it rejects recordings that are too short or silent, that sound like speech (short voiced runs and a gliding pitch, the same test as `cover.py`'s warning), or that hold almost no clear voice (noise, or a phone playing the song). `backend/voicecheck.py` does this with a small numpy pitch tracker in about 0.2 s. The job is stored as `queued`.
 3. The scheduler (a thread in the backend) sends queued jobs to RunPod while fewer than `MAX_CONCURRENT_JOBS` are running. The job input holds no audio: only the song file name, three backend URLs, and a signed token valid for that one job.
 4. The worker downloads the reference, runs `cover.py --vocal-source lead`, reports progress stages, and uploads the MP3. The backend accepts only a valid MP3, marks the job `completed`, and deletes the voice recording.
-5. The browser polls the job and plays or downloads the cover. Covers are deleted after `RESULT_RETENTION_HOURS` (72 h by default), and owners can delete them sooner.
+5. The browser polls the job, shows its place in the queue and an estimated wait (from the median of the last 20 covers), then plays or downloads the cover. The worker encodes the MP3 at 128 kbit/s (`WORKER_MP3_BITRATE`), about 1 MB a minute on mobile data. Covers are deleted after `RESULT_RETENTION_HOURS` (72 h by default), and owners can delete them sooner.
+6. The owner can turn 15–60 s of the cover into a 720×1280 share video for TikTok, Reels or WhatsApp. The video shows the title, artist, an "AI cover" label, timed lyrics when available, and "Make yours at <site>". `backend/sharevideo.py` renders it with ffmpeg on the API server's CPU, about 1–3 s per video, one at a time. Phones get a Share button (Web Share API), and every browser gets a download. Each cover keeps only its latest video, which is deleted with the cover.
+
+### Sing-along guides and lyrics
+
+`tools/make_guides.py` needs a song's stem cache (`work/<id>_*`, created by its first cover). It finds the 12–20 s stretch, beginning and ending between phrases, where the isolated lead vocal is clearest. That is also where Seed-VC converts best. It writes `catalog/guides/<id>.json` with `<id>-vocal.mp3` (the original mix) and `<id>-karaoke.mp3` (music only), about 170 KB each. Run it after adding songs:
+
+```bash
+.venv/bin/python tools/make_guides.py            # every song; or pass song ids
+```
+
+To choose a section by hand, add `"guide_start": 62.5` (and optionally `"guide_seconds": 15`) to the song in `songs.json` and run the tool again. A song without guide clips offers only free recording.
+
+Timed lyrics are optional: put `catalog/lyrics/<id>.lrc` (`[mm:ss.xx] line`, times in the original song) and restart the backend. Lyrics then scroll during the sing-along and appear in share videos. Song lyrics are copyrighted, so add them only for songs you have the rights to display.
+
+### Language
+
+The site is in Nepali and English. Nepali is the default for browsers set to Nepali or on Nepal time (most phones in Nepal run in English), and the header button switches language and remembers the choice. All text lives in `frontend/src/i18n.tsx`. API errors carry a `code` (and `params`) that the browser translates, with the English `error` text as the fallback.
 
 ## Local development
 
@@ -72,7 +92,7 @@ backend/.venv/bin/python -m pytest backend/tests worker/tests   # API, security,
 2. **Image.** `docker build -f worker/Dockerfile -t <registry>/cover-worker:<tag> .`, then push it to a registry RunPod can pull from.
 3. **Endpoint.** Create a Serverless endpoint with that image and the network volume. Choose a GPU with at least 16 GB (separation and conversion share it), and set the environment variable `WORKER_ALLOWED_ORIGINS=https://your-domain`. The worker refuses URLs for any other host. Set max workers to match `MAX_CONCURRENT_JOBS`. Idle timeout and FlashBoot trade cost against cold starts.
 
-Every job loads the models again, because `cover.py` runs as a subprocess. Expect tens of seconds of loading before conversion starts.
+Every job loads the models again, because `cover.py` runs as a subprocess. Expect tens of seconds of loading before conversion starts. `WORKER_MP3_BITRATE` (64k–320k, default 128k) sets the size of the cover users download.
 
 ### 2. Website and API
 
@@ -83,7 +103,7 @@ cp deploy/.env.example deploy/.env      # fill in DOMAIN, PUBLIC_URL, SECRET_KEY
 docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
 ```
 
-Caddy obtains and renews the TLS certificate automatically. Ports 80 and 443 must be reachable. The backend container is not published and stores its database and audio in the `backend-data` volume. Back up that volume if job history matters.
+Run `tools/make_guides.py` before building, so `catalog/guides/` is copied into the backend image. Without it, users can only record freely. Caddy obtains and renews the TLS certificate automatically. Ports 80 and 443 must be reachable. The backend container is not published and stores its database and audio in the `backend-data` volume. Back up that volume if job history matters.
 
 Production refuses to start without HTTPS URLs, a 32+ character `SECRET_KEY`, Turnstile keys and RunPod settings. Run exactly one backend process: the scheduler and the quota lock live in it.
 
@@ -105,15 +125,18 @@ Not covered: accounts, payments, and moderation of what users sing. Rights to th
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/config` | Turnstile site key and limits; issues the session cookie |
-| GET | `/api/songs` | Catalog |
+| GET | `/api/songs` | Catalog, with each song's guide (start, length, lyric lines) or `null` |
+| GET | `/api/songs/<id>/guide/vocal`, `/guide/karaoke` | Sing-along clips (MP3, cacheable) |
 | GET | `/api/jobs` | This session's covers (latest 20) |
 | POST | `/api/jobs?song_id=<id>` | Raw audio body. Headers: `X-Cover-Studio: 1`, `X-Voice-Consent: own-voice`, `X-Turnstile-Token`. Returns `202` |
 | GET | `/api/jobs/<id>` | Status: `queued`, `dispatched`, `processing` (with `stage`), `completed`, `failed`, `expired` |
 | GET | `/api/jobs/<id>/audio[?download=1]` | MP3 with range support |
+| POST | `/api/jobs/<id>/video` | JSON `{"start": s, "seconds": 15\|30\|45\|60, "lang": "ne"\|"en"}`; renders the share video. Needs `X-Cover-Studio: 1`. Limited by `SHARE_VIDEOS_PER_HOUR` per session and `MAX_WAITING_VIDEOS` queued |
+| GET | `/api/jobs/<id>/video[?download=1]` | The latest share video (MP4) |
 | DELETE | `/api/jobs/<id>` | Deletes the cover and cancels it if running. Needs `X-Cover-Studio: 1` |
 | GET/POST/PUT | `/internal/jobs/<id>/reference`, `/progress`, `/result` | Worker only, `Authorization: Bearer <job token>` |
 
-Errors are JSON `{"error": "<message for the user>"}`. Rate limits answer `429` with `Retry-After`.
+Errors are JSON `{"error": "<English message>", "code": "<code>", "params": {...}}`; the browser shows `code` translated (`frontend/src/i18n.tsx`). Failed jobs carry `error_code`. Rate limits answer `429` with `Retry-After`.
 
 ## Pipeline notes
 

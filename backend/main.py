@@ -18,12 +18,13 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import turnstile
+from . import sharevideo, turnstile
 from .audio import AudioError, decode_reference, probe_mp3
-from .catalog import load_catalog
+from .catalog import GUIDE_KINDS, guide_path, load_catalog
 from .config import Settings, load_settings
 from .db import make_session_factory
 from .dispatch import Dispatcher, make_dispatcher
@@ -39,11 +40,29 @@ class BodyTooLarge(Exception):
     pass
 
 
+def user_error(status: int, code: str, message: str, headers: dict | None = None, **params) -> HTTPException:
+    """An error the browser shows. `code` (plus params) lets it translate; `error` is the English text."""
+    detail = {"error": message, "code": code}
+    if params:
+        detail["params"] = params
+    return HTTPException(status, detail, headers=headers)
+
+
+def quota_error(error: QuotaError) -> HTTPException:
+    return user_error(429, error.code, str(error), headers={"Retry-After": str(error.retry_after)})
+
+
+class VideoRequest(BaseModel):
+    start: float
+    seconds: int
+    lang: str = "en"
+
+
 async def save_body(request: Request, target: Path, limit: int) -> int:
     declared = request.headers.get("content-length")
     if declared is not None:
         if not re.fullmatch(r"\d{1,12}", declared):
-            raise HTTPException(400, "Invalid Content-Length.")
+            raise user_error(400, "bad_request", "Invalid Content-Length.")
         if int(declared) > limit:
             raise BodyTooLarge
     size = 0
@@ -65,7 +84,11 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
     scheduler = Scheduler(store, dispatcher or make_dispatcher(settings))
     api_limiter = SlidingWindowLimiter(settings.api_requests_per_minute, 60)
     upload_limiter = SlidingWindowLimiter(settings.upload_attempts_per_10min, 600)
+    video_limiter = SlidingWindowLimiter(settings.share_videos_per_hour, 3600)
     decode_slots = anyio.Semaphore(4)
+    # Videos render on this server's CPU: one at a time, and only a short line may wait.
+    video_slots = anyio.Semaphore(1)
+    video_waiting = {"count": 0}
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -85,16 +108,18 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
     # ------------------------------------------------------------------ errors
     @app.exception_handler(HTTPException)
     async def http_error(_request, error: HTTPException):
-        return JSONResponse({"error": error.detail}, status_code=error.status_code, headers=error.headers)
+        body = error.detail if isinstance(error.detail, dict) else {"error": error.detail}
+        return JSONResponse(body, status_code=error.status_code, headers=error.headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_request, _error):
-        return JSONResponse({"error": "Invalid request."}, status_code=400)
+        return JSONResponse({"error": "Invalid request.", "code": "bad_request"}, status_code=400)
 
     @app.exception_handler(Exception)
     async def server_error(_request, error: Exception):
         log.exception("unhandled error", exc_info=error)
-        return JSONResponse({"error": "Something went wrong on our side. Please try again."}, status_code=500)
+        return JSONResponse({"error": "Something went wrong on our side. Please try again.", "code": "server_error"},
+                            status_code=500)
 
     # ------------------------------------------------------------------ dependencies
     def ip_key(request: Request) -> str:
@@ -102,7 +127,7 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
 
     def rate_limited(request: Request) -> None:
         if not api_limiter.allow(client_ip(request, settings)):
-            raise HTTPException(429, "Too many requests. Slow down a little.", headers={"Retry-After": "60"})
+            raise user_error(429, "rate_limited", "Too many requests. Slow down a little.", headers={"Retry-After": "60"})
 
     def session_key(request: Request, response: Response) -> str:
         token = request.cookies.get(settings.cookie_name, "")
@@ -120,7 +145,7 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
         key = existing_session_key(request)
         job = store.get_owned(job_id, key) if key and JOB_ID.fullmatch(job_id) else None
         if job is None:
-            raise HTTPException(404, "Cover not found.")
+            raise user_error(404, "not_found", "Cover not found.")
         return job
 
     def worker_job(job_id: str, request: Request):
@@ -147,11 +172,21 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
             "min_reference_seconds": settings.min_reference_seconds,
             "max_reference_seconds": settings.max_reference_seconds,
             "result_retention_hours": settings.result_retention_hours,
+            "share_lengths": list(sharevideo.LENGTHS),
         }
 
     @app.get("/api/songs", dependencies=[Depends(rate_limited)])
     def list_songs():
         return {"songs": [song.public() for song in songs.values()]}
+
+    @app.get("/api/songs/{song_id}/guide/{kind}", dependencies=[Depends(rate_limited)])
+    def song_guide(song_id: str, kind: str):
+        song = songs.get(song_id)
+        if song is None or song.guide is None or kind not in GUIDE_KINDS:
+            raise user_error(404, "not_found", "Not found.")
+        return FileResponse(guide_path(settings.catalog_path.parent, song.id, kind), media_type="audio/mpeg",
+                            headers={"Cache-Control": "public, max-age=86400",
+                                     "Content-Security-Policy": "default-src 'none'; sandbox"})
 
     @app.get("/api/jobs", dependencies=[Depends(rate_limited)])
     def list_jobs(session: str = Depends(session_key)):
@@ -162,18 +197,20 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
                          ip: str = Depends(ip_key)):
         require_same_origin(request, settings)
         if request.headers.get("x-voice-consent") != "own-voice":
-            raise HTTPException(400, "Please confirm this is your own voice.")
+            raise user_error(400, "consent_required", "Please confirm this is your own voice.")
         song = songs.get(song_id)
         if song is None:
-            raise HTTPException(404, "Choose a song from the list.")
+            raise user_error(404, "unknown_song", "Choose a song from the list.")
         if not upload_limiter.allow(ip):
-            raise HTTPException(429, "Too many attempts. Please wait a few minutes.", headers={"Retry-After": "600"})
+            raise user_error(429, "too_many_attempts", "Too many attempts. Please wait a few minutes.",
+                             headers={"Retry-After": "600"})
         try:
             await run_in_threadpool(store.check_quota, session, ip)
         except QuotaError as error:
-            raise HTTPException(429, str(error), headers={"Retry-After": str(error.retry_after)}) from error
+            raise quota_error(error) from error
         if not await turnstile.verify(settings, request.headers.get("x-turnstile-token"), client_ip(request, settings)):
-            raise HTTPException(403, "We couldn't verify you're human. Please complete the check and try again.")
+            raise user_error(403, "turnstile_failed",
+                             "We couldn't verify you're human. Please complete the check and try again.")
 
         tmp = settings.data_dir / "tmp"
         upload = tmp / f"{uuid.uuid4().hex}.upload"
@@ -183,9 +220,9 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
                 await save_body(request, upload, settings.max_upload_bytes)
             except BodyTooLarge as error:
                 mib = settings.max_upload_bytes // (1024 * 1024)
-                raise HTTPException(413, f"Recordings must be smaller than {mib} MB.") from error
+                raise user_error(413, "too_large", f"Recordings must be smaller than {mib} MB.", mb=mib) from error
             if upload.stat().st_size == 0:
-                raise HTTPException(400, "The recording is empty.")
+                raise user_error(400, "empty_recording", "The recording is empty.")
             async with decode_slots:
                 info = await run_in_threadpool(
                     decode_reference, upload, decoded,
@@ -193,9 +230,9 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
             return await run_in_threadpool(store.create, session_key=session, ip_key=ip, song=song,
                                            reference=decoded, seconds=info.seconds)
         except AudioError as error:
-            raise HTTPException(422, str(error)) from error
+            raise user_error(422, error.code, str(error), **error.params) from error
         except QuotaError as error:
-            raise HTTPException(429, str(error), headers={"Retry-After": str(error.retry_after)}) from error
+            raise quota_error(error) from error
         finally:
             upload.unlink(missing_ok=True)
             decoded.unlink(missing_ok=True)
@@ -208,10 +245,64 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
     def get_audio(download: bool = False, job=Depends(owned_job)):
         path = store.result_path(job.id)
         if job.status != "completed" or not path.is_file():
-            raise HTTPException(404, "This cover is not available.")
+            raise user_error(404, "not_available", "This cover is not available.")
         song = songs.get(job.song_id)
         name = f"{song.id if song else 'cover'}-my-cover.mp3"
         return FileResponse(path, media_type="audio/mpeg", filename=name,
+                            content_disposition_type="attachment" if download else "inline",
+                            headers={"Content-Security-Policy": "default-src 'none'; sandbox"})
+
+    @app.post("/api/jobs/{job_id}/video", dependencies=[Depends(rate_limited)])
+    async def make_video(request: Request, body: VideoRequest, job=Depends(owned_job),
+                         session: str = Depends(session_key)):
+        require_same_origin(request, settings)
+        if body.seconds not in sharevideo.LENGTHS or body.lang not in sharevideo.LABELS:
+            raise user_error(400, "bad_request", "Invalid request.")
+        cover = store.result_path(job.id)
+        if job.status != "completed" or not cover.is_file():
+            raise user_error(404, "not_available", "This cover is not available.")
+        if not video_limiter.allow(session):
+            raise user_error(429, "video_limit", "You've made a lot of videos this hour. Please try again later.",
+                             headers={"Retry-After": "900"})
+        if video_waiting["count"] >= settings.max_waiting_videos:
+            raise user_error(503, "video_busy", "Lots of people are making videos right now. Try again in a minute.",
+                             headers={"Retry-After": "60"})
+        song = songs.get(job.song_id)
+        video_waiting["count"] += 1
+        try:
+            async with video_slots:
+                duration = await run_in_threadpool(sharevideo.audio_duration, cover)
+                seconds = min(body.seconds, int(duration))
+                if seconds < 5:
+                    raise user_error(422, "video_failed", "We couldn't make a video of this cover.")
+                start = round(min(max(0.0, body.start), duration - seconds), 2)
+                lines = song.lines_between(start, start + seconds) if song else []
+                partial = store.dir(job.id) / f"share-{uuid.uuid4().hex}.mp4"
+                try:
+                    await run_in_threadpool(
+                        sharevideo.render, cover, partial,
+                        request=sharevideo.ShareRequest(start=start, seconds=seconds, lang=body.lang),
+                        title=song.title if song else "My cover", artist=song.artist if song else "",
+                        site=settings.share_site, lines=lines, work_dir=store.dir(job.id))
+                    partial.replace(store.video_path(job.id))
+                except sharevideo.VideoError as error:
+                    log.warning("video for %s failed: %s", job.id, error)
+                    raise user_error(500, "video_failed", "We couldn't make a video of this cover.") from error
+                finally:
+                    partial.unlink(missing_ok=True)
+        finally:
+            video_waiting["count"] -= 1
+        path = store.video_path(job.id)
+        return {"video_url": f"/api/jobs/{job.id}/video?v={int(path.stat().st_mtime * 1000)}",
+                "bytes": path.stat().st_size, "start": start, "seconds": seconds}
+
+    @app.get("/api/jobs/{job_id}/video", dependencies=[Depends(rate_limited)])
+    def get_video(download: bool = False, job=Depends(owned_job)):
+        path = store.video_path(job.id)
+        if job.status != "completed" or not path.is_file():
+            raise user_error(404, "not_available", "This video is not available.")
+        song = songs.get(job.song_id)
+        return FileResponse(path, media_type="video/mp4", filename=f"{song.id if song else 'cover'}-my-cover.mp4",
                             content_disposition_type="attachment" if download else "inline",
                             headers={"Content-Security-Policy": "default-src 'none'; sandbox"})
 
@@ -263,7 +354,7 @@ def create_app(settings: Settings | None = None, dispatcher: Dispatcher | None =
 
     @app.api_route("/api/{_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
     def api_not_found(_path: str):
-        raise HTTPException(404, "Not found.")
+        raise user_error(404, "not_found", "Not found.")
 
     if settings.frontend_dist and settings.frontend_dist.is_dir():
         app.mount("/", StaticFiles(directory=settings.frontend_dist, html=True), name="frontend")

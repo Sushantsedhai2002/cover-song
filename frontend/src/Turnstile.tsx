@@ -36,11 +36,14 @@ type Props = {
   /** Increment to get a fresh token (tokens are single-use). */
   resetSignal: number;
   onToken: (token: string | null) => void;
-  onError: (message: string) => void;
+  /** "turnstile_error" or "turnstile_blocked"; translated by i18n.tsx as err.<code>. */
+  onError: (code: "turnstile_error" | "turnstile_blocked") => void;
+  /** Widget language: "en", or "auto" (the browser's) where Turnstile may not support Nepali. */
+  language: string;
 };
 
 /** Cloudflare's bot check. Only shown when the backend has a site key configured. */
-export function Turnstile({ siteKey, action, resetSignal, onToken, onError }: Props) {
+export function Turnstile({ siteKey, action, resetSignal, onToken, onError, language }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const widget = useRef<string | null>(null);
   const api = useRef<TurnstileApi | null>(null);
@@ -57,21 +60,22 @@ export function Turnstile({ siteKey, action, resetSignal, onToken, onError }: Pr
           sitekey: siteKey,
           action,
           theme: "dark",
+          language,
           callback: (token: string) => callbacks.current.onToken(token),
           "expired-callback": () => callbacks.current.onToken(null),
           "error-callback": () => {
             callbacks.current.onToken(null);
-            callbacks.current.onError("The human check couldn't load. Refresh the page and try again.");
+            callbacks.current.onError("turnstile_error");
           },
         });
       })
-      .catch(() => callbacks.current.onError("The human check couldn't load. Disable content blockers for this site and refresh."));
+      .catch(() => callbacks.current.onError("turnstile_blocked"));
     return () => {
       cancelled = true;
       if (widget.current && api.current) api.current.remove(widget.current);
       widget.current = null;
     };
-  }, [siteKey, action]);
+  }, [siteKey, action, language]);
 
   useEffect(() => {
     if (resetSignal && widget.current && api.current) {

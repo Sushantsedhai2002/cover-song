@@ -87,6 +87,11 @@ class Settings:
     max_concurrent_jobs: int = 3
     upload_attempts_per_10min: int = 10
     api_requests_per_minute: int = 120
+    # Share videos render on the API server's CPU (about 1-3 s each); these keep it responsive.
+    share_videos_per_hour: int = 10
+    max_waiting_videos: int = 4
+    # Address printed on share videos ("Make yours at ..."). Default: the host of PUBLIC_URL.
+    share_site_label: str = ""
 
     job_timeout_seconds: int = 30 * 60
     queue_ttl_seconds: int = 60 * 60
@@ -112,6 +117,11 @@ class Settings:
             hosts.add(callback)
         hosts.update(self.extra_hosts)
         return sorted(h for h in hosts if h)
+
+    @property
+    def share_site(self) -> str:
+        host = urlsplit(self.public_url).hostname or "cover studio"
+        return self.share_site_label or (host[4:] if host.startswith("www.") else host)
 
     @property
     def callback_base(self) -> str:
@@ -175,10 +185,12 @@ def load_settings(env: dict | None = None) -> Settings:
     s.runpod_endpoint_id = env.get("RUNPOD_ENDPOINT_ID", "")
     s.local_worker_python = env.get("LOCAL_WORKER_PYTHON", s.local_worker_python)
     s.local_cover_script = env.get("LOCAL_COVER_SCRIPT", "")
+    s.share_site_label = env.get("SHARE_SITE_LABEL", "").strip()[:40]
     for name in ("max_upload_bytes", "max_result_bytes", "min_reference_seconds", "max_reference_seconds",
                  "ip_hourly_limit", "ip_daily_limit", "session_daily_limit", "global_daily_limit",
                  "max_active_per_session", "max_active_per_ip", "max_queued", "max_concurrent_jobs", "upload_attempts_per_10min",
-                 "api_requests_per_minute", "job_timeout_seconds", "queue_ttl_seconds", "result_retention_hours"):
+                 "api_requests_per_minute", "job_timeout_seconds", "queue_ttl_seconds", "result_retention_hours",
+                 "share_videos_per_hour", "max_waiting_videos"):
         setattr(s, name, _int(env, name.upper(), getattr(s, name)))
     if "MAX_CONCURRENT_JOBS" not in env and s.dispatch_mode == "local":
         s.max_concurrent_jobs = 1  # one local GPU
